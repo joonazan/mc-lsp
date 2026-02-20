@@ -509,8 +509,23 @@ impl LspMcpServer {
             });
         }
 
-        serde_json::to_string_pretty(&matches)
-            .unwrap_or_else(|e| format!("Error serializing results: {}", e))
+        // Format output in a more readable way
+        let mut output = String::new();
+        for (i, m) in matches.iter().enumerate() {
+            if i > 0 {
+                output.push_str("\n\n");
+            }
+            output.push_str(&format!(
+                "{} [{}]\n  at {} line {}:{}",
+                m.module_path, m.kind, m.location.uri, m.location.line, m.location.column
+            ));
+        }
+
+        if output.is_empty() {
+            "No symbols found".to_string()
+        } else {
+            output
+        }
     }
 
     #[tool(
@@ -603,8 +618,30 @@ impl LspMcpServer {
             });
         }
 
-        serde_json::to_string_pretty(&matches)
-            .unwrap_or_else(|e| format!("Error serializing results: {}", e))
+        // Format output in a more readable way
+        let mut output = String::new();
+        for (i, m) in matches.iter().enumerate() {
+            if i > 0 {
+                output.push_str("\n\n");
+            }
+            if m.module_path.is_empty() {
+                output.push_str(&format!(
+                    "Reference at {}:{}:{}",
+                    m.location.uri, m.location.line, m.location.column
+                ));
+            } else {
+                output.push_str(&format!(
+                    "{}\n  at {}:{}:{}",
+                    m.module_path, m.location.uri, m.location.line, m.location.column
+                ));
+            }
+        }
+
+        if output.is_empty() {
+            "No references found".to_string()
+        } else {
+            output
+        }
     }
 
     #[tool(
@@ -636,7 +673,7 @@ impl LspMcpServer {
         };
 
         if let Some(hover) = hover {
-            let signature = match &hover.contents {
+            match &hover.contents {
                 lsp_types::HoverContents::Scalar(markup) => markup_content_to_string(markup),
                 lsp_types::HoverContents::Array(markups) => markups
                     .iter()
@@ -644,22 +681,7 @@ impl LspMcpServer {
                     .collect::<Vec<_>>()
                     .join("\n"),
                 lsp_types::HoverContents::Markup(markup) => markup.value.clone(),
-            };
-
-            let module_path = parse_module_path_from_hover(&serde_json::to_value(&hover).unwrap())
-                .unwrap_or_default();
-
-            let kind = infer_symbol_kind(&signature);
-
-            let examine_result = ExamineResult {
-                signature,
-                documentation: None, // Extracted from markup content
-                kind,
-                module_path,
-            };
-
-            serde_json::to_string_pretty(&examine_result)
-                .unwrap_or_else(|e| format!("Error serializing result: {}", e))
+            }
         } else {
             "No hover information available".to_string()
         }
@@ -765,31 +787,6 @@ fn parse_module_path_from_hover(value: &serde_json::Value) -> Option<String> {
         }
     }
     None
-}
-
-fn infer_symbol_kind(signature: &str) -> String {
-    let sig_lower = signature.to_lowercase();
-    if sig_lower.contains("fn ") || sig_lower.contains("function") {
-        "function".to_string()
-    } else if sig_lower.contains("struct ") {
-        "struct".to_string()
-    } else if sig_lower.contains("enum ") {
-        "enum".to_string()
-    } else if sig_lower.contains("trait ") {
-        "trait".to_string()
-    } else if sig_lower.contains("impl ") {
-        "impl".to_string()
-    } else if sig_lower.contains("const ") {
-        "constant".to_string()
-    } else if sig_lower.contains("static ") {
-        "static".to_string()
-    } else if sig_lower.contains("mod ") {
-        "module".to_string()
-    } else if sig_lower.contains("type ") {
-        "type".to_string()
-    } else {
-        "unknown".to_string()
-    }
 }
 
 // ============================================================================

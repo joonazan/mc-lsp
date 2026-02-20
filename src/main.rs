@@ -378,6 +378,14 @@ pub struct ExamineResult {
     pub module_path: String,
 }
 
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ReadSymbolInput {
+    #[schemars(
+        description = "Full module path (e.g., 'std::collections::HashMap' or 'rust_mcp::LspClient')"
+    )]
+    pub module_path: String,
+}
+
 // ============================================================================
 // MCP Server Implementation
 // ============================================================================
@@ -482,21 +490,11 @@ impl LspMcpServer {
         for symbol in symbols {
             let kind = symbol_kind_to_string(symbol.kind);
 
-            // Get hover info to extract full module path
-            let module_path = if let Ok(hover_result) = client
-                .request(
-                    "textDocument/hover",
-                    serde_json::json!({
-                        "textDocument": { "uri": symbol.location.uri.as_str() },
-                        "position": symbol.location.range.start
-                    }),
-                )
-                .await
-            {
-                parse_module_path_from_hover(&hover_result).unwrap_or_else(|| symbol.name.clone())
-            } else {
-                symbol.name.clone()
-            };
+            // Use containerName as the module path (more efficient than hover requests)
+            let module_path = symbol
+                .container_name
+                .clone()
+                .unwrap_or_else(|| symbol.name.clone());
 
             matches.push(SymbolMatch {
                 module_path,
@@ -686,11 +684,166 @@ impl LspMcpServer {
             "No hover information available".to_string()
         }
     }
+
+    #[tool(
+        name = "read_symbol",
+        description = "Read a symbol's definition by its module path (e.g., 'std::collections::HashMap' or 'rust_mcp::LspClient')"
+    )]
+    async fn read_symbol(&self, Parameters(input): Parameters<ReadSymbolInput>) -> String {
+        let client = match self.get_client().await {
+            Ok(c) => c,
+            Err(e) => return format!("Error: {}", e),
+        };
+
+        // Extract the symbol name (last component of the module path)
+        let symbol_name = input
+            .module_path
+            .split("::")
+            .last()
+            .unwrap_or(&input.module_path);
+
+        // Search for the symbol
+        let result = match client
+            .request(
+                "workspace/symbol",
+                serde_json::json!({ "query": symbol_name }),
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return format!("Failed to search for symbol: {}", e),
+        };
+
+        let symbols: Vec<lsp_types::SymbolInformation> =
+            serde_json::from_value(result).unwrap_or_default();
+
+        // Find the symbol with matching module path using containerName
+        for symbol in symbols {
+            // Construct full module path from containerName and symbol name
+            let full_module_path = if let Some(container) = &symbol.container_name {
+                format!("{}::{}", container, symbol.name)
+            } else {
+                symbol.name.clone()
+            };
+
+            // Check for exact match or partial match (last component)
+            let matches = full_module_path == input.module_path
+                || input.module_path.ends_with(&format!("::{}", symbol.name))
+                || symbol_name == &symbol.name;
+
+            if matches {
+                // Found the symbol - get document symbols to find full range
+                let doc_symbols_result = client
+                    .request(
+                        "textDocument/documentSymbol",
+                        serde_json::json!({
+                            "textDocument": { "uri": symbol.location.uri.as_str() }
+                        }),
+                    )
+                    .await;
+
+                let doc_symbols_result = match doc_symbols_result {
+                    Ok(r) => r,
+                    Err(e) => return format!("Error: Failed to get document symbols: {}", e),
+                };
+
+                // Parse the document symbols response
+                let doc_symbols: Vec<lsp_types::DocumentSymbol> =
+                    match serde_json::from_value(doc_symbols_result.clone()) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            // Try parsing as SymbolInformation array (some LSPs return this)
+                            let info_symbols: Vec<lsp_types::SymbolInformation> =
+                                match serde_json::from_value(doc_symbols_result) {
+                                    Ok(s) => s,
+                                    Err(_) => {
+                                        return format!("Error: Failed to parse document symbols");
+                                    }
+                                };
+                            // Convert to DocumentSymbol (with just the range)
+                            info_symbols
+                                .into_iter()
+                                .map(|s| lsp_types::DocumentSymbol {
+                                    name: s.name,
+                                    detail: None,
+                                    kind: s.kind,
+                                    tags: None,
+                                    deprecated: None,
+                                    range: s.location.range,
+                                    selection_range: s.location.range,
+                                    children: None,
+                                })
+                                .collect()
+                        }
+                    };
+
+                // Find the matching document symbol by name and position
+                let target_name = symbol_name;
+                if let Some(doc_symbol) =
+                    find_symbol_by_name(&doc_symbols, target_name, &symbol.location.range.start)
+                {
+                    // Read the file content
+                    let uri = symbol.location.uri.as_str();
+                    let file_path = uri.trim_start_matches("file://");
+                    let content = match std::fs::read_to_string(file_path) {
+                        Ok(c) => c,
+                        Err(e) => return format!("Error: Failed to read file: {}", e),
+                    };
+
+                    // Extract the definition from the range
+                    let lines: Vec<&str> = content.lines().collect();
+                    let start_line = doc_symbol.range.start.line as usize;
+                    let end_line = doc_symbol.range.end.line as usize;
+
+                    let definition: Vec<&str> = if end_line < lines.len() {
+                        lines[start_line..=end_line].to_vec()
+                    } else {
+                        lines[start_line..].to_vec()
+                    };
+
+                    return definition.join("\n");
+                } else {
+                    return format!("Error: Could not find symbol '{}' in document", target_name);
+                }
+            }
+        }
+
+        format!("Error: Symbol not found: {}", input.module_path)
+    }
 }
 
 // ============================================================================
 // Helper Functions
 // ============================================================================
+
+/// Recursively find a document symbol by name that contains the given position
+fn find_symbol_by_name(
+    symbols: &[lsp_types::DocumentSymbol],
+    target_name: &str,
+    position: &lsp_types::Position,
+) -> Option<lsp_types::DocumentSymbol> {
+    for symbol in symbols {
+        // Check if this symbol matches the name and contains the position
+        if symbol.name == target_name && position_in_range(&symbol.selection_range, position) {
+            return Some(symbol.clone());
+        }
+        // Check children recursively (for methods inside impl blocks)
+        if let Some(children) = &symbol.children {
+            if let Some(found) = find_symbol_by_name(children, target_name, position) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Check if a position is within a range
+fn position_in_range(range: &lsp_types::Range, position: &lsp_types::Position) -> bool {
+    position.line >= range.start.line
+        && position.line <= range.end.line
+        && (position.line != range.start.line || position.character >= range.start.character)
+        && (position.line != range.end.line || position.character <= range.end.character)
+}
 
 fn symbol_kind_to_string(kind: SymbolKind) -> String {
     match kind {
@@ -769,19 +922,30 @@ fn markup_content_to_string(markup: &lsp_types::MarkedString) -> String {
 
 fn parse_module_path_from_hover(value: &serde_json::Value) -> Option<String> {
     // rust-analyzer includes the module path in hover responses
-    // Try to extract it from the markup content
+    // The module path appears in the first code block
     if let Some(contents) = value.get("contents") {
         if let Some(markup) = contents.get("value") {
             let content = markup.as_str()?;
-            // Look for module path pattern (e.g., "std::collections::HashMap")
-            // This is typically in the first line or in a specific format
+
+            // Extract content from the first code block
+            let mut in_code_block = false;
+            let mut code_block_count = 0;
+
             for line in content.lines() {
-                if line.contains("::") && !line.starts_with("```") {
-                    // Clean up the line
-                    let cleaned = line.trim().trim_end_matches(':').trim();
-                    if cleaned.contains("::") && !cleaned.starts_with("//") {
-                        return Some(cleaned.to_string());
+                let trimmed = line.trim();
+
+                if trimmed.starts_with("```") {
+                    in_code_block = !in_code_block;
+                    if in_code_block {
+                        code_block_count += 1;
                     }
+                    continue;
+                }
+
+                // Get content from the first code block
+                if in_code_block && code_block_count == 1 && !trimmed.is_empty() {
+                    // This is the module path
+                    return Some(trimmed.to_string());
                 }
             }
         }

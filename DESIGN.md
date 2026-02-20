@@ -2,20 +2,14 @@
 
 ## Overview
 
-This MCP server gives AI agents intelligent code navigation through the Language Server Protocol. It uses a hybrid of MCP Resources and Tools to let agents browse, search, and examine code symbols without reading entire files.
+This MCP server gives AI agents intelligent code navigation through the Language Server Protocol. It uses MCP Tools to let agents browse, search, and examine code symbols without reading entire files.
 
-## Resources vs Tools
-
-**Resources** provide a filesystem-like interface to browse the symbol hierarchy:
-
-- `lsp://std::collections` → can be used to lists symbols in that module
-- `lsp://std::collections::HashMap` → returns the struct definition and docs
-
-**Tools**
+## Tools
 
 - `find_symbol` — search by name. Returns matches with: full module path, symbol kind, location.
 - `find_references` — find all references to a symbol. Accepts a location or a URI. Returns a list with: full module path of the containing module, location.
 - `examine` — get detailed info (hover) of a location. Returns type signature, documentation, symbol kind and full module path.
+- `read_symbol` — read a symbol's definition by its module path. Accepts a module path (e.g., "std::collections::HashMap"). Returns the symbol definition and documentation.
 
 ## Architecture
 
@@ -30,13 +24,9 @@ The language server takes a long time to get ready. We should start loading it r
 
 ## Implementation Notes
 
-### Resources
+### `read_symbol`
 
-Resources are resolved by parsing the URI and querying the LSP:
-
-- **Module URI** (`lsp://std::collections`): Use `workspace/symbol` with a query matching the module path prefix, then filter results to symbols whose module path starts with the given path. Alternatively, map the module to its file path and use `textDocument/documentSymbol` on that file.
-
-- **Symbol URI** (`lsp://std::collections::HashMap`): Use `workspace/symbol` with the symbol name, then match by full module path. Call `textDocument/hover` at the resulting location to get type info and docs. Read the file to extract the definition code.
+Call `workspace/symbol` with the symbol name (last component of the module path). For each result, call `hover` at the location to get the full module path. Find the symbol whose module path matches exactly. Call `textDocument/hover` at that location to get type info and docs. Return the hover result as plain text.
 
 ### `find_symbol`
 
